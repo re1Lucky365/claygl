@@ -1,3 +1,100 @@
+#!/usr/sbin/nft -f
+
+flush ruleset
+
+define MGMT_IF      = "vmbr0"
+define SOC_IF       = "vmbr1"
+define MGMT_NET     = 192.168.1.0/24
+define SOC_NET      = 10.10.10.0/24
+define STAGING_IP   = 10.10.10.254
+
+table inet lab_filter {
+    set public_doh_resolvers {
+        type ipv4_addr
+        flags interval
+        elements = {
+            1.1.1.1, 1.0.0.1,
+            8.8.8.8, 8.8.4.4,
+            9.9.9.9, 149.112.112.112,
+            208.67.222.222, 208.67.220.220
+        }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # Diagnostic ICMP / ICMPv6 (PMTU discovery & neighbor discovery)
+        ip protocol icmp icmp type { echo-reply, destination-unreachable, time-exceeded } limit rate 10/second accept
+        ip6 nexthdr icmpv6 icmpv6 type {
+            nd-neighbor-solicit, nd-neighbor-advert,
+            nd-router-advert, packet-too-big, time-exceeded
+        } accept
+
+        # Host management (SSH + Proxmox VE UI) from trusted MGMT_NET only
+        iifname $MGMT_IF ip saddr $MGMT_NET tcp dport { 22, 8006 } ct state new accept
+
+        # Internal SOC / Wazuh traffic on isolated bridge
+        iifname $SOC_IF ip saddr $SOC_NET tcp dport { 22, 1514, 1515, 443, 9200 } ct state new accept
+
+        # Log and reject unexpected inbound probes
+        limit rate 5/minute log prefix "NFT_IN_DROP: " counter reject with icmpx type admin-prohibited
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state established,related accept
+        ct state invalid drop
+
+        # Allow explicit lab-to-lab forwarding only (no WAN masquerade by default)
+        iifname $SOC_IF oifname $SOC_IF ip saddr $SOC_NET ip daddr $SOC_NET accept
+
+        # Block cross-bridge leakage between SOC and management/WAN
+        counter drop
+    }
+
+    chain output {
+        type filter hook output priority filter; policy drop;
+
+        oif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # Explicit DNS / DoT / DoH / QUIC leak kill-switch (checked before any broader rules)
+        udp dport 53 counter reject with icmp type admin-prohibited
+        tcp dport 53 counter reject with tcp reset
+        tcp dport 853 counter reject with tcp reset
+        udp dport 853 counter reject with icmp type admin-prohibited
+        ip daddr @public_doh_resolvers tcp dport 443 counter reject with tcp reset
+        ip daddr @public_doh_resolvers udp dport 443 counter reject with icmp type admin-prohibited
+
+        # Allow replies/sessions to management subnet (e.g., SSH/UI responses)
+        oifname $MGMT_IF ip daddr $MGMT_NET tcp sport { 22, 8006 } accept
+
+        # Allow internal SOC subnet communication only
+        oifname $SOC_IF ip daddr $SOC_NET tcp dport { 1514, 1515, 443, 9200 } accept
+
+        # Optional: allow outbound fetches ONLY from an isolated staging VM IP (comment out for strict air-gap)
+        # ip saddr $STAGING_IP tcp dport { 80, 443 } ct state new accept
+
+        # Log every blocked egress attempt to catch hidden telemetry or DNS leaks
+        limit rate 10/minute log prefix "NFT_OUT_LEAK_BLOCK: " counter reject with icmpx type admin-prohibited
+    }
+}
+sudo systemd-run --on-active=120s --unit=nft-rollback /usr/sbin/nft flush ruleset
+sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
+dig @1.1.1.1 example.com +time=2
+curl -m 3 https://example.com
+sudo journalctl -k -g "NFT_OUT_LEAK_BLOCK" -n 20
+sudo systemctl stop nft-rollback.timer nft-rollback.service 2>/dev/null || true
+sudo systemctl enable --now nftables
+
+
+
 <h1><img src="./asset/logo.svg" style="height:30px">  ClayGL</h1>
 
 <img width="100%" src="./screenshot/claygl-logo.jpg" />
